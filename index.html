@@ -5,12 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ETF Portfolio Simulator</title>
 <link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="research.css?v=1">
 </head>
 <body>
 <header>
   <div class="brand">ETF Portfolio Simulator</div>
+  <nav class="view-nav">
+    <button id="nav-etf" class="on" type="button">ETF Simulator</button>
+    <button id="nav-research" type="button">Stock Research</button>
+  </nav>
 </header>
 
+<div id="view-etf">
 <main>
   <section>
     <h2>Inputs</h2>
@@ -200,9 +206,15 @@
 <footer>
   <p id="sourceLine">Data source: see META in data.js.</p>
 </footer>
+</div>
+
+<div id="view-research" hidden></div>
 
 <script src="data.js"></script>
 <script src="app.js?v=2"></script>
 <script src="institutional.js?v=3"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<script src="research-calc.js?v=1"></script>
+<script src="research.js?v=1"></script>
 </body>
 </html>
