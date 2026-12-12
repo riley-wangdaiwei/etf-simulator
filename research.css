@@ -147,12 +147,15 @@ body.research-active { max-width: 1400px; }
 #view-research .sr-popover .sr-pop-note { color: #999; margin-top: 6px; }
 
 /* ---- Charts ---- */
-#view-research .sr-chart {
-  width: 100%; height: 300px; background: #000; border: 1px solid #222;
-  margin: 12px 0 4px; display: block;
+/* Fixed-height wrapper: Chart.js fills this box. Without it the
+   canvas/parent sizing feedback loop stretches charts unboundedly. */
+#view-research .sr-chart-wrap {
+  position: relative; height: 300px; background: #000;
+  border: 1px solid #222; margin: 12px 0 4px;
 }
-#view-research .sr-chart-tall { height: 360px; }
-#view-research .sr-chart-small { height: 200px; }
+#view-research .sr-chart-wrap-tall { height: 360px; }
+#view-research .sr-chart-wrap-small { height: 200px; }
+#view-research .sr-chart { width: 100%; height: 100%; display: block; }
 #view-research .sr-chart-row { display: flex; flex-wrap: wrap; gap: 16px; }
 #view-research .sr-chart-row > div { flex: 1 1 320px; min-width: 0; }
 

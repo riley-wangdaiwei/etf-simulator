@@ -905,7 +905,11 @@
     }
     html += '<p class="sr-note">Common-size: each line as % of the denominator. ' +
       'Darker shading = larger share.</p>' +
-      commonSizeTable('Income statement (% of revenue)', INCOME_ROWS, fin.income.revenue, 'income') +
+      // Diluted shares is a share count, not a money line — "% of
+      // revenue" for it is meaningless, so it stays out of this table.
+      commonSizeTable('Income statement (% of revenue)',
+        INCOME_ROWS.filter(function (r) { return r[0] !== 'dilutedShares'; }),
+        fin.income.revenue, 'income') +
       commonSizeTable('Balance sheet (% of total assets)', BALANCE_ROWS, fin.balance.totalAssets, 'balance');
 
     // Margins history + ratios history (click a number for formula/inputs).
@@ -1116,6 +1120,19 @@
     var canvas = $(id);
     if (!canvas || typeof window.Chart === 'undefined') return;
     if (charts[id]) { try { charts[id].destroy(); } catch (e) { /* ignore */ } }
+    // Chart.js (responsive + maintainAspectRatio:false) sizes the
+    // canvas to its parent. A bare canvas in a plain section div
+    // makes the parent grow with the canvas — a feedback loop that
+    // stretches the chart many screens tall. Wrap every canvas in a
+    // fixed-height relative container so it has a stable box to fill.
+    if (!canvas.parentNode.classList.contains('sr-chart-wrap')) {
+      var wrap = document.createElement('div');
+      wrap.className = 'sr-chart-wrap' +
+        (canvas.classList.contains('sr-chart-tall') ? ' sr-chart-wrap-tall' : '') +
+        (canvas.classList.contains('sr-chart-small') ? ' sr-chart-wrap-small' : '');
+      canvas.parentNode.insertBefore(wrap, canvas);
+      wrap.appendChild(canvas);
+    }
     config.options = config.options || {};
     config.options.responsive = true;
     config.options.maintainAspectRatio = false;
