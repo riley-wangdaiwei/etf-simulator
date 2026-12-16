@@ -892,9 +892,14 @@
       }).join('') + '</tbody></table></div>';
 
     // Common-size tables with monochrome shading.
+    // Common-size cell styling (her call 2026-12-16): positive values
+    // get white shading scaled by size; negative values get red text
+    // and no shading, so a big loss no longer looks brighter than a
+    // small profit.
     function shade(v) {
       if (v === null) return '';
-      var a = Math.min(0.38, Math.abs(v) * 0.55);
+      if (v < 0) return ' style="color:#e5534b"';
+      var a = Math.min(0.38, v * 0.55);
       return ' style="background:rgba(255,255,255,' + a.toFixed(3) + ')"';
     }
     function commonSizeTable(title, rows, denominator, customStmt) {
