@@ -293,6 +293,12 @@
     };
   }
   var state = defaultState();
+  // Import-merge UI state (not persisted): a single-company import
+  // whose ticker matches an existing company waits here for the
+  // merge / add-as-new choice; importNotice is the one-line summary
+  // shown after an import until dismissed.
+  var pendingImport = null; // { existingId, imported }
+  var importNotice = '';
   function loadState() {
     try {
       var raw = window.localStorage.getItem(STORAGE_KEY);
@@ -469,6 +475,10 @@
         ? '<p class="sr-banner">Review date passed for: ' +
           overdue.map(function (c) { return esc(c.ticker) + ' (' + esc(c.thesis.reviewDate) + ')'; }).join(', ') +
           ' — time to re-check the thesis.</p>' : '') +
+      (importNotice
+        ? '<p class="sr-banner">' + esc(importNotice) +
+          ' <button type="button" class="sr-btn sr-btn-small" data-action="dismiss-notice">Dismiss</button></p>'
+        : '') +
       '</div>';
   }
   function todayStr() {
@@ -508,7 +518,8 @@
     } else body = renderCompany(co);
     root.innerHTML = renderTopbar() +
       '<div class="sr-layout">' + renderSidebar() +
-      '<div class="sr-content">' + body + '</div></div>';
+      '<div class="sr-content">' + body + '</div></div>' +
+      (pendingImport ? renderImportModal() : '');
     growAllTextareas();
     drawCharts();
     if (y !== null) window.scrollTo(0, y);
@@ -1682,13 +1693,108 @@
         return;
       }
       var co = ensureCompanyShape(single);
+      // If a company with this ticker already exists, ask whether to
+      // merge into it instead of creating a duplicate.
+      var existing = null;
+      state.companies.forEach(function (c) {
+        if (!existing && c.ticker.toLowerCase() === co.ticker.toLowerCase()) existing = c;
+      });
+      if (existing) {
+        pendingImport = { existingId: existing.id, imported: co };
+        renderResearch(true);
+        return;
+      }
       co.id = uid(); // never collide with an existing company
       state.companies.push(co);
       state.activeCompanyId = co.id;
       state.mode = 'research';
+      importNotice = 'Imported ' + co.ticker + ' as a new company.';
       save(true); renderResearch();
     };
     reader.readAsText(file);
+  }
+
+  function renderImportModal() {
+    var existing = null;
+    state.companies.forEach(function (c) {
+      if (c.id === pendingImport.existingId) existing = c;
+    });
+    var imp = pendingImport.imported;
+    if (!existing) { pendingImport = null; return ''; }
+    var unitsNote = imp.units !== existing.units
+      ? '<p class="sr-note">The file is in ' + esc(imp.units) + '; values will be ' +
+        'converted to this company’s units (' + esc(existing.units) + ') automatically.</p>'
+      : '';
+    return '<div class="sr-modal-overlay"><div class="sr-modal" role="dialog" aria-modal="true">' +
+      '<h3>Import ' + esc(imp.ticker) + ' — ' + esc(imp.name) + '</h3>' +
+      '<p>A company with ticker <strong>' + esc(existing.ticker) + '</strong> (' +
+      esc(existing.name) + ') already exists. Merge the imported data into it, ' +
+      'or add it as a separate company?</p>' + unitsNote +
+      '<div class="sr-modal-actions">' +
+      '<button type="button" class="sr-btn" data-action="import-merge-fill">' +
+      'Merge into existing — fill blanks only</button>' +
+      '<span class="sr-note">Your existing values are kept. Where both sides have a ' +
+      'different value, yours stays and the conflict is reported.</span>' +
+      '<button type="button" class="sr-btn" data-action="import-merge-overwrite">' +
+      'Merge into existing — imported values overwrite</button>' +
+      '<span class="sr-note">Imported values replace yours where they differ. ' +
+      'Notes are still appended, never replaced, in both merge modes.</span>' +
+      '<button type="button" class="sr-btn" data-action="import-add-new">' +
+      'Add as a new company</button>' +
+      '<button type="button" class="sr-btn" data-action="import-cancel">Cancel</button>' +
+      '</div></div></div>';
+  }
+
+  function importSummaryText(ticker, report, overwrite) {
+    var parts = ['Merged import into ' + ticker + ': ' + report.filled +
+      ' value(s) filled'];
+    if (report.overwritten) parts.push(report.overwritten + ' overwritten');
+    if (report.conflictCount) {
+      parts.push(report.conflictCount + ' conflict(s) kept your existing value' +
+        (report.conflicts.length
+          ? ' (e.g. ' + report.conflicts[0].path +
+            (report.conflicts[0].year ? ' ' + report.conflicts[0].year : '') +
+            ': yours ' + report.conflicts[0].existing +
+            ', imported ' + report.conflicts[0].imported + ')'
+          : ''));
+    }
+    if (report.sourcesAdded) parts.push(report.sourcesAdded + ' source(s) added');
+    if (report.rowsAdded) parts.push(report.rowsAdded + ' new row(s) added');
+    if (report.yearsAdded.length) {
+      parts.push('years added: ' + report.yearsAdded.join(', '));
+    }
+    if (report.droppedYears.length) {
+      parts.push('oldest year(s) dropped to stay within 16: ' +
+        report.droppedYears.join(', '));
+    }
+    return parts.join('; ') + '.';
+  }
+
+  function applyPendingImport(mode) {
+    if (!pendingImport) return;
+    var imp = pendingImport.imported;
+    var existing = null, existingIdx = -1;
+    state.companies.forEach(function (c, i) {
+      if (c.id === pendingImport.existingId) { existing = c; existingIdx = i; }
+    });
+    pendingImport = null;
+    if (!existing || mode === 'cancel') { renderResearch(true); return; }
+    if (mode === 'add-new') {
+      imp.id = uid();
+      state.companies.push(imp);
+      state.activeCompanyId = imp.id;
+      state.mode = 'research';
+      importNotice = 'Imported ' + imp.ticker + ' as a new company.';
+    } else {
+      var result = C.mergeCompany(existing, imp, mode === 'overwrite');
+      result.company.id = existing.id;
+      state.companies[existingIdx] = ensureCompanyShape(result.company);
+      state.activeCompanyId = existing.id;
+      state.mode = 'research';
+      importNotice = importSummaryText(existing.ticker, result.report,
+        mode === 'overwrite');
+    }
+    save(true); renderResearch();
   }
 
   // ------------------------------------------------------------------
@@ -2032,6 +2138,11 @@
       }
       case 'export-one': exportOne(); return;
       case 'export-all': exportAll(); return;
+      case 'import-merge-fill': applyPendingImport('fill'); return;
+      case 'import-merge-overwrite': applyPendingImport('overwrite'); return;
+      case 'import-add-new': applyPendingImport('add-new'); return;
+      case 'import-cancel': applyPendingImport('cancel'); return;
+      case 'dismiss-notice': importNotice = ''; renderResearch(true); return;
       case 'import': {
         var fileInput = $('sr-import-file');
         if (fileInput) fileInput.click();

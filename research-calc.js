@@ -984,6 +984,324 @@
     }
   }
 
+  // ------------------------------------------------------------------
+  // Merge an imported company into an existing one (same ticker).
+  //
+  // Why: importing a single-company JSON used to always create a NEW
+  // company, so data prepared elsewhere (e.g. financials extracted
+  // from 10-Ks) landed in a duplicate instead of the company the user
+  // had already set up with notes. mergeCompany folds the imported
+  // company into the existing one:
+  //
+  //   * Years: union of both year lists (sorted, capped at 16 keeping
+  //     the most recent; dropped years are reported). Every
+  //     year-aligned array is realigned to the union.
+  //   * Units: imported money values are converted into the EXISTING
+  //     company's units (thousands/millions/billions are exact powers
+  //     of 1000), so importing a thousands file into a millions
+  //     company cannot silently corrupt magnitudes. KPI values are
+  //     NOT converted (they are not necessarily money).
+  //   * Values: imported fills blanks. Where both sides have a value
+  //     and they differ, `overwrite` decides: false keeps the
+  //     existing value and records a conflict; true takes the
+  //     imported value. Equal values (within float tolerance after
+  //     unit conversion) are not conflicts.
+  //   * Row tables (segments, geography, KPI rows, add-backs, custom
+  //     statement rows) merge by name/label, case-insensitive; new
+  //     rows are appended.
+  //   * Sources append, de-duplicated by URL + title.
+  //   * Notes are NEVER overwritten in either mode: imported note
+  //     text is appended to existing text (unless already contained),
+  //     because the existing notes are the user's own writing.
+  //   * Bullet lists (SWOT, priorities) union, de-duplicated.
+  //   * Ticker, name, units, and id stay the existing company's.
+  //
+  // Inputs must already be full-shape companies (research.js runs
+  // ensureCompanyShape on both). Neither input is mutated.
+  // Returns { company, report } where report counts what happened:
+  // { filled, overwritten, conflicts: [{path, year, existing,
+  //   imported}], conflictCount, sourcesAdded, rowsAdded,
+  //   yearsAdded: [], droppedYears: [] }.
+  // ------------------------------------------------------------------
+  function mergeCompany(existing, imported, overwrite) {
+    var co = JSON.parse(JSON.stringify(existing));
+    var imp = JSON.parse(JSON.stringify(imported));
+    var report = { filled: 0, overwritten: 0, conflicts: [], conflictCount: 0,
+      sourcesAdded: 0, rowsAdded: 0, yearsAdded: [], droppedYears: [] };
+    var scale = unitsMultiplier(imp.units) / unitsMultiplier(co.units);
+
+    // --- years: union, cap 16 (keep most recent) ---
+    var yearSet = {};
+    co.years.concat(imp.years).forEach(function (y) { yearSet[y] = true; });
+    var years = Object.keys(yearSet).map(Number).sort(function (a, b) { return a - b; });
+    if (years.length > 16) {
+      report.droppedYears = years.slice(0, years.length - 16);
+      years = years.slice(years.length - 16);
+    }
+    report.yearsAdded = years.filter(function (y) { return co.years.indexOf(y) < 0; });
+    var oldYears = co.years, impYears = imp.years;
+    co.years = years;
+
+    function realign(values, fromYears) {
+      var byYear = {};
+      (values || []).forEach(function (v, i) { byYear[fromYears[i]] = num(v); });
+      return years.map(function (y) {
+        return Object.prototype.hasOwnProperty.call(byYear, y) ? byYear[y] : null;
+      });
+    }
+    function sameVal(a, b) {
+      return Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
+    }
+    // Merge one year-aligned series. `money` applies unit conversion
+    // to the imported side. Returns the merged aligned array.
+    function mergeSeries(curValues, impValues, path, money) {
+      var cur = realign(curValues, oldYears);
+      var inc = realign(impValues, impYears).map(function (v) {
+        return v === null ? null : (money ? v * scale : v);
+      });
+      return cur.map(function (cv, i) {
+        var iv = inc[i];
+        if (iv === null) return cv;
+        if (cv === null) { report.filled++; return iv; }
+        if (sameVal(cv, iv)) return cv;
+        if (overwrite) { report.overwritten++; return iv; }
+        report.conflictCount++;
+        if (report.conflicts.length < 50) {
+          report.conflicts.push({ path: path, year: years[i], existing: cv, imported: iv });
+        }
+        return cv;
+      });
+    }
+    // Row tables matched by name: segments, geography, add-backs.
+    function mergeRows(curRows, impRows, path, money) {
+      var byName = {};
+      curRows.forEach(function (r) {
+        r.values = realign(r.values, oldYears);
+        byName[String(r.name || '').trim().toLowerCase()] = r;
+      });
+      (impRows || []).forEach(function (r) {
+        var key = String(r.name || '').trim().toLowerCase();
+        if (key && byName[key]) {
+          byName[key].values = mergeSeries(byName[key].values, r.values,
+            path + ' "' + r.name + '"', money);
+        } else {
+          var added = { name: r.name, values: mergeSeries([], r.values,
+            path + ' "' + r.name + '"', money) };
+          curRows.push(added);
+          if (key) byName[key] = added;
+          report.rowsAdded++;
+        }
+      });
+      return curRows;
+    }
+    function mergeNote(cur, inc) {
+      cur = typeof cur === 'string' ? cur : '';
+      inc = typeof inc === 'string' ? inc : '';
+      if (!inc.trim()) return cur;
+      if (!cur.trim()) { report.filled++; return inc; }
+      if (cur.indexOf(inc.trim()) >= 0) return cur;
+      report.filled++;
+      return cur + '\n\n' + inc;
+    }
+    function mergeScalar(cur, inc, path) {
+      var curBlank = cur === null || cur === undefined || cur === '';
+      var incBlank = inc === null || inc === undefined || inc === '';
+      if (incBlank) return cur;
+      if (curBlank) { report.filled++; return inc; }
+      if (cur === inc) return cur;
+      if (overwrite) { report.overwritten++; return inc; }
+      report.conflictCount++;
+      if (report.conflicts.length < 50) {
+        report.conflicts.push({ path: path, year: null, existing: cur, imported: inc });
+      }
+      return cur;
+    }
+    function mergeBullets(cur, inc) {
+      var seen = {};
+      var out = [];
+      (cur || []).concat(inc || []).forEach(function (b) {
+        var s = String(b || '').trim();
+        if (s && !seen[s]) { seen[s] = true; out.push(s); }
+      });
+      if (out.length > (cur || []).length) report.filled += out.length - (cur || []).length;
+      return out;
+    }
+
+    // --- Knowing the Company ---
+    var k = co.knowing, ik = imp.knowing;
+    k.segments = mergeRows(k.segments, ik.segments, 'Segments', true);
+    k.segmentsNotes = mergeNote(k.segmentsNotes, ik.segmentsNotes);
+    k.revChars.recurring = mergeSeries(k.revChars.recurring, ik.revChars.recurring,
+      'Recurring revenue', true);
+    k.revChars.services = mergeSeries(k.revChars.services, ik.revChars.services,
+      'Services/other revenue', true);
+    k.revChars.notes = mergeNote(k.revChars.notes, ik.revChars.notes);
+    k.geography = mergeRows(k.geography, ik.geography, 'Geography', true);
+    k.geographyNotes = mergeNote(k.geographyNotes, ik.geographyNotes);
+    ['insiderPct', 'dualClass', 'founderVotingPct', 'topHolders', 'numCustomers']
+      .forEach(function (f) {
+        k.stakeholders[f] = mergeScalar(k.stakeholders[f], ik.stakeholders[f],
+          'Stakeholders.' + f);
+      });
+    k.stakeholders.notes = mergeNote(k.stakeholders.notes, ik.stakeholders.notes);
+    // KPIs: periods union (existing order first), rows by name, no scaling.
+    var periods = k.kpis.periods.slice();
+    ik.kpis.periods.forEach(function (p) { if (periods.indexOf(p) < 0) periods.push(p); });
+    function realignPeriods(values, fromPeriods) {
+      var byP = {};
+      (values || []).forEach(function (v, i) { byP[fromPeriods[i]] = num(v); });
+      return periods.map(function (p) {
+        return Object.prototype.hasOwnProperty.call(byP, p) ? byP[p] : null;
+      });
+    }
+    var kpiByName = {};
+    k.kpis.rows.forEach(function (r) {
+      r.values = realignPeriods(r.values, k.kpis.periods);
+      kpiByName[String(r.name || '').trim().toLowerCase()] = r;
+    });
+    ik.kpis.rows.forEach(function (r) {
+      var key = String(r.name || '').trim().toLowerCase();
+      var inc = realignPeriods(r.values, ik.kpis.periods);
+      if (key && kpiByName[key]) {
+        var cur = kpiByName[key].values;
+        kpiByName[key].values = cur.map(function (cv, i) {
+          var iv = inc[i];
+          if (iv === null) return cv;
+          if (cv === null) { report.filled++; return iv; }
+          if (sameVal(cv, iv)) return cv;
+          if (overwrite) { report.overwritten++; return iv; }
+          report.conflictCount++;
+          if (report.conflicts.length < 50) {
+            report.conflicts.push({ path: 'KPI "' + r.name + '"', year: periods[i],
+              existing: cv, imported: iv });
+          }
+          return cv;
+        });
+      } else {
+        var addedKpi = { name: r.name, values: inc };
+        inc.forEach(function (v) { if (v !== null) report.filled++; });
+        k.kpis.rows.push(addedKpi);
+        if (key) kpiByName[key] = addedKpi;
+        report.rowsAdded++;
+      }
+    });
+    k.kpis.periods = periods;
+    k.kpiNotes = mergeNote(k.kpiNotes, ik.kpiNotes);
+
+    // --- Sources: append, dedupe by URL + title ---
+    var srcSeen = {};
+    co.sources.forEach(function (s) { srcSeen[(s.url || '') + '|' + (s.title || '')] = true; });
+    imp.sources.forEach(function (s) {
+      var key = (s.url || '') + '|' + (s.title || '');
+      if (!srcSeen[key]) { co.sources.push(s); srcSeen[key] = true; report.sourcesAdded++; }
+    });
+    co.sourcesNotes = mergeNote(co.sourcesNotes, imp.sourcesNotes);
+
+    // --- Financials ---
+    var f = co.financials, impF = imp.financials;
+    ['income', 'balance', 'cashflow'].forEach(function (stmt) {
+      var keys = {};
+      Object.keys(f[stmt]).concat(Object.keys(impF[stmt]))
+        .forEach(function (key) { keys[key] = true; });
+      Object.keys(keys).forEach(function (key) {
+        f[stmt][key] = mergeSeries(f[stmt][key] || [], impF[stmt][key] || [],
+          stmt + '.' + key, true);
+      });
+      // Custom rows matched by label; values live in customValues by key.
+      var byLabel = {};
+      f.customRows[stmt].forEach(function (r) {
+        f.customValues[r.key] = realign(f.customValues[r.key] || [], oldYears);
+        byLabel[String(r.label || '').trim().toLowerCase()] = r;
+      });
+      impF.customRows[stmt].forEach(function (r) {
+        var labelKey = String(r.label || '').trim().toLowerCase();
+        if (labelKey && byLabel[labelKey]) {
+          var target = byLabel[labelKey];
+          f.customValues[target.key] = mergeSeries(f.customValues[target.key],
+            impF.customValues[r.key] || [], stmt + ' custom "' + r.label + '"', true);
+        } else {
+          var newKey = r.key;
+          while (f.customValues[newKey]) newKey = newKey + '-imp';
+          f.customRows[stmt].push({ key: newKey, label: r.label });
+          f.customValues[newKey] = mergeSeries([], impF.customValues[r.key] || [],
+            stmt + ' custom "' + r.label + '"', true);
+          report.rowsAdded++;
+        }
+      });
+    });
+    f.market.sharePrice = mergeScalar(f.market.sharePrice, impF.market.sharePrice,
+      'Share price');
+    f.market.priceDate = mergeScalar(f.market.priceDate, impF.market.priceDate,
+      'Share price date');
+    f.nonGaap.opIncome = mergeSeries(f.nonGaap.opIncome, impF.nonGaap.opIncome,
+      'Non-GAAP operating income', true);
+    f.nonGaap.netIncome = mergeSeries(f.nonGaap.netIncome, impF.nonGaap.netIncome,
+      'Non-GAAP net income', true);
+    f.nonGaap.addBacks = mergeRows(f.nonGaap.addBacks, impF.nonGaap.addBacks,
+      'Add-back', true);
+    // Quarterly: periods union, money lines scaled.
+    var qPeriods = f.quarterly.periods.slice();
+    impF.quarterly.periods.forEach(function (p) {
+      if (qPeriods.indexOf(p) < 0) qPeriods.push(p);
+    });
+    ['revenue', 'netIncome', 'ocf', 'capex'].forEach(function (key) {
+      var curByP = {}, incByP = {};
+      (f.quarterly[key] || []).forEach(function (v, i) {
+        curByP[f.quarterly.periods[i]] = num(v);
+      });
+      (impF.quarterly[key] || []).forEach(function (v, i) {
+        var nv = num(v);
+        incByP[impF.quarterly.periods[i]] = nv === null ? null : nv * scale;
+      });
+      f.quarterly[key] = qPeriods.map(function (p) {
+        var cv = Object.prototype.hasOwnProperty.call(curByP, p) ? curByP[p] : null;
+        var iv = Object.prototype.hasOwnProperty.call(incByP, p) ? incByP[p] : null;
+        if (iv === null) return cv;
+        if (cv === null) { report.filled++; return iv; }
+        if (sameVal(cv, iv)) return cv;
+        if (overwrite) { report.overwritten++; return iv; }
+        report.conflictCount++;
+        if (report.conflicts.length < 50) {
+          report.conflicts.push({ path: 'Quarterly ' + key, year: p,
+            existing: cv, imported: iv });
+        }
+        return cv;
+      });
+    });
+    f.quarterly.periods = qPeriods;
+    ['income', 'balance', 'cashflow', 'market', 'nonGaap', 'quarterly']
+      .forEach(function (key) { f.notes[key] = mergeNote(f.notes[key], impF.notes[key]); });
+
+    // --- Analysis / Red Flags / SWOT / Strategy / Thesis ---
+    co.analysisNotes = mergeNote(co.analysisNotes, imp.analysisNotes);
+    var rf = co.redFlags, irf = imp.redFlags;
+    ['relatedParty', 'conflicts'].forEach(function (key) {
+      if (overwrite) rf[key].found = !!irf[key].found;
+      else if (!rf[key].found && irf[key].found) { rf[key].found = true; report.filled++; }
+      rf[key].notes = mergeNote(rf[key].notes, irf[key].notes);
+    });
+    rf.comp.ceoPay = mergeScalar(rf.comp.ceoPay, irf.comp.ceoPay, 'CEO pay');
+    rf.comp.pctStock = mergeScalar(rf.comp.pctStock, irf.comp.pctStock, 'CEO % in stock');
+    rf.comp.notes = mergeNote(rf.comp.notes, irf.comp.notes);
+    rf.shenanigansNotes = mergeNote(rf.shenanigansNotes, irf.shenanigansNotes);
+    ['strengths', 'weaknesses', 'opportunities', 'threats'].forEach(function (q) {
+      co.swot[q] = mergeBullets(co.swot[q], imp.swot[q]);
+      co.swot.notes[q] = mergeNote(co.swot.notes[q], imp.swot.notes[q]);
+    });
+    co.strategy.priorities = mergeBullets(co.strategy.priorities, imp.strategy.priorities);
+    co.strategy.prioritiesNotes = mergeNote(co.strategy.prioritiesNotes,
+      imp.strategy.prioritiesNotes);
+    co.strategy.investingNotes = mergeNote(co.strategy.investingNotes,
+      imp.strategy.investingNotes);
+    ['sentence', 'buyDate', 'reviewDate', 'sellTriggers'].forEach(function (field) {
+      co.thesis[field] = mergeScalar(co.thesis[field], imp.thesis[field],
+        'Thesis.' + field);
+    });
+    co.thesis.notes = mergeNote(co.thesis.notes, imp.thesis.notes);
+
+    return { company: co, report: report };
+  }
+
   var ResearchCalc = {
     num: num, isNum: isNum, div: div, pctChange: pctChange,
     growthSeries: growthSeries, at: at, avgWithPrior: avgWithPrior,
@@ -999,6 +1317,7 @@
     ocfVsNiCheck: ocfVsNiCheck, checkboxLight: checkboxLight,
     ttm: ttm, indexSeries: indexSeries,
     RADAR_AXES: RADAR_AXES, radarScores: radarScores,
+    mergeCompany: mergeCompany,
     fmtPct: fmtPct, fmtPctSigned: fmtPctSigned, fmtX: fmtX,
     fmtNum: fmtNum, fmtDollars: fmtDollars, fmtMetric: fmtMetric
   };

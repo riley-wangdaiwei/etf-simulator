@@ -197,3 +197,21 @@ body.research-active { max-width: 1400px; }
 #view-research .sr-compare-text h3 { margin: 0 0 8px; font-size: 15px; }
 #view-research .sr-compare-text ul { margin: 0 0 8px 18px; padding: 0; }
 #view-research .sr-compare-text p { white-space: pre-wrap; word-break: break-word; }
+
+/* ---- Import merge dialog ---- */
+#view-research .sr-modal-overlay {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.75);
+  display: flex; align-items: center; justify-content: center; z-index: 50;
+}
+#view-research .sr-modal {
+  background: #000; border: 1px solid #444; color: #eee;
+  max-width: 520px; width: calc(100% - 32px); padding: 20px 22px;
+}
+#view-research .sr-modal h3 { margin: 0 0 10px; font-size: 16px; }
+#view-research .sr-modal p { margin: 0 0 12px; line-height: 1.5; }
+#view-research .sr-modal-actions {
+  display: flex; flex-direction: column; gap: 6px; margin-top: 14px;
+}
+#view-research .sr-modal-actions .sr-btn { text-align: left; }
+#view-research .sr-modal-actions .sr-note { margin: 0 0 8px; }
+#view-research .sr-btn-small { padding: 1px 8px; font-size: 12px; }
